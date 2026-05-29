@@ -1,0 +1,21 @@
+{
+  "defaults": {
+    "backend": "openrouter",
+    "model": "minimax/minimax-m2.5:free",
+    "system_prompt": "Eres un asistente técnico. Responde en castellano."
+  },
+  "backends": {
+    "openrouter": {
+      "type": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "headers": {
+        "X-Title": "miopencode"
+      }
+    }
+  },
+  "models_list": {
+    "probe": true,
+    "probe_limit": 10
+  }
+}

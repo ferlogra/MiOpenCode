@@ -1,0 +1,517 @@
+# -*- coding: utf-8 -*-
+# FUNCIONALIDAD: Agente LLM + bucle PLAN/REFLECT + ejecución de skills + tools.
+# REQUERIDO POR: miopencode/cli/main.py (REPL) y miopencode/http/daemon.py (API).
+# NOTA LOG: emite log('debug', ...) para trazabilidad con /levellog debug/all.
+# NOTA ENS: cada decisión registra timestamp, decisión, contexto, razón (si trace-agent activo).
+from __future__ import print_function, unicode_literals
+
+import json
+import time
+
+from miopencode.agent.backends import build_backend
+from miopencode.agent.loop import reflect_prompt, extract_json, content  # plan_prompt ya no se usa directamente
+from miopencode.agent_trace import use_skill, action, reflect, is_enabled
+from miopencode.core.context_meter import emit_usage
+from miopencode.core.skill_selector import select
+from miopencode.core.skill_loader import load_body
+from miopencode.core.telemetry import append_jsonl
+from miopencode.core.lifecycle import lifecycle_state, allowlisted
+from miopencode.core.logger import log
+
+_ENS_LOG = []
+
+
+def _ens_log(decision, contexto, razon):
+    # Se activa con --trace-agent (CLI)
+    try:
+        from miopencode.cli.main import _TRACE_AGENT
+    except Exception:
+        _TRACE_AGENT = False
+    if _TRACE_AGENT:
+        entry = {
+            'ts': time.time(),
+            'decision': decision,
+            'contexto': contexto,
+            'razon': razon
+        }
+        _ENS_LOG.append(entry)
+        try:
+            log('trace', json.dumps(entry, ensure_ascii=False))
+        except Exception:
+            pass
+
+
+def _safe_json(obj):
+    try:
+        return json.dumps(obj, ensure_ascii=False, indent=2)
+    except Exception:
+        try:
+            return json.dumps(obj)
+        except Exception:
+            return str(obj)
+
+
+def _detect_url(text):
+    try:
+        import re
+        m = re.search(r'(https?://[^\s]+)', text or '')
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _detect_role_from_prompt(prompt):
+    """
+    Heurística: detecta rol sugerido por el texto del usuario.
+    - web si hay URL o términos 'descargar html', 'web', 'url'
+    - fs si aparecen 'fichero', 'archivo', 'directorio', 'carpeta', 'listar', 'read', 'stat'
+    - default en otro caso
+    """
+    t = (prompt or '').lower()
+    if _detect_url(prompt):
+        return 'web'
+    for k in ('descargar', 'html', 'url=', 'http://', 'https://', 'webfetch', 'web-loader'):
+        if k in t:
+            return 'web'
+    for k in ('fichero', 'archivo', 'directorio', 'carpeta', 'listar', 'list_dir', 'systemfetch', 'read_file', 'stat'):
+        if k in t:
+            return 'fs'
+    return 'default'
+
+
+def _detect_role_from_override(selected_override):
+    """
+    Si el usuario fuerza skills, derivamos rol:
+    - opencode-orchestrator => orchestrator
+    - web-loader => web
+    - si hay algo tipo system-* => fs
+    """
+    if not selected_override:
+        return None
+    low = [str(x).strip().lower() for x in selected_override]
+    if 'opencode-orchestrator' in low:
+        return 'orchestrator'
+    if 'web-loader' in low:
+        return 'web'
+    for x in low:
+        if x.startswith('system') or x.endswith('loader') and 'web' not in x:
+            return 'fs'
+    return None
+
+
+def _tools_brief(tools):
+    """
+    Resume tools disponibles (ToolRegistry.list()) si existe.
+    """
+    try:
+        rows = tools.list()  # [(name, help), ...]
+    except Exception:
+        return ''
+    out = []
+    for name, help_text in rows:
+        out.append('- %s :: %s' % (name, help_text or ''))
+    return '\n'.join(out)
+
+
+def plan_prompt_for_role(role, user, skills_brief, tools_brief):
+    """
+    PLAN parametrizado por rol.
+    - default: plan general
+    - web: fuerza web-loader/webfetch
+    - fs: fuerza systemfetch para lectura/listado/stat
+    - orchestrator: exige plan inicial + revisión de skills/tools + plan refinado
+    """
+    role = (role or 'default').strip().lower()
+
+    base = []
+    base.append("SYSTEM CONTEXT")
+    base.append("Eres un generador de planes ejecutables. NO eres un chatbot.")
+    base.append("Devuelve SOLO un bloque ```json ...``` con acciones.")
+    base.append("")
+    base.append("AVAILABLE TOOLS (name + help)")
+    base.append(tools_brief or '')
+    base.append("")
+    base.append("AVAILABLE SKILLS (name + description only)")
+    base.append(skills_brief or '')
+    base.append("")
+    base.append("REGLAS GENERALES")
+    base.append("- Si hay acciones ejecutables, NO respondas con texto explicativo.")
+    base.append("- Acciones permitidas:")
+    base.append("  - {\"type\":\"respond\",\"text\":\"...\"}")
+    base.append("  - {\"type\":\"skill\",\"name\":\"<skill>\",\"input\":\"<texto opcional>\"}")
+    base.append("  - {\"type\":\"tool\",\"name\":\"<tool>\",\"args\":{...}}")
+    base.append("")
+    base.append("ESQUEMA")
+    base.append("```json")
+    base.append("{")
+    base.append("  \"actions\": [],")
+    base.append("  \"done\": false")
+    base.append("}")
+    base.append("```")
+    base.append("")
+
+    if role == 'web':
+        base.append("ROL=WEB")
+        base.append("Reglas WEB:")
+        base.append("- Si el usuario menciona una URL (http/https) o pide descargar HTML, usa:")
+        base.append("  {\"type\":\"skill\",\"name\":\"web-loader\",\"input\":\"<url>\"}")
+        base.append("- Alternativamente puedes usar tool directamente:")
+        base.append("  {\"type\":\"tool\",\"name\":\"webfetch\",\"args\":{\"url\":\"<url>\"}}")
+        base.append("")
+
+    elif role == 'fs':
+        base.append("ROL=FS")
+        base.append("Reglas FS:")
+        base.append("- Para listar/leer/stat ficheros, usa tool systemfetch:")
+        base.append("  {\"type\":\"tool\",\"name\":\"systemfetch\",\"args\":{\"action\":\"list|read|stat\",\"path\":\"...\"}}")
+        base.append("- Para escribir, usa tool write_file (pedirá autorización si escribe en cwd):")
+        base.append("  {\"type\":\"tool\",\"name\":\"write_file\",\"args\":{\"path\":\"...\",\"content\":\"...\",\"overwrite\":false,\"temp\":false}}")
+        base.append("")
+
+    elif role == 'orchestrator':
+        base.append("ROL=ORCHESTRATOR")
+        base.append("Reglas ORCHESTRATOR:")
+        base.append("- Debes proponer un PLAN inicial (interno) y luego un PLAN refinado final (el JSON que devuelves).")
+        base.append("- Revisa TODOS los skills disponibles y selecciona los convenientes.")
+        base.append("- Si la tarea requiere herramientas (webfetch/systemfetch), úsala con acciones type=tool.")
+        base.append("- Devuelve SOLO el PLAN FINAL como JSON (actions/done).")
+        base.append("")
+
+    else:
+        base.append("ROL=DEFAULT")
+        base.append("Reglas DEFAULT:")
+        base.append("- Elige skills relevantes; si hay URL considera web-loader/webfetch.")
+        base.append("- Si hay tareas de FS considera systemfetch.")
+        base.append("")
+
+    base.append("USUARIO:")
+    base.append(user or '')
+    return '\n'.join(base)
+
+
+class Agent(object):
+
+    def _add_tokens_from_resp(self, resp, skill_name=None):
+        try:
+            from miopencode.cli.main import TOKEN_COUNTER
+        except Exception:
+            TOKEN_COUNTER = None
+        if TOKEN_COUNTER is None:
+            return
+        try:
+            usage = resp.get('usage') if isinstance(resp, dict) else None
+            total = None
+            if isinstance(usage, dict):
+                total = usage.get('total_tokens')
+                if total is None:
+                    pt = int(usage.get('prompt_tokens', 0) or 0)
+                    ct = int(usage.get('completion_tokens', 0) or 0)
+                    total = pt + ct
+            if total is None:
+                total = int((len(str(resp)) + 3) / 4)
+            TOKEN_COUNTER.add(int(total or 0), skill=skill_name)
+            log('debug', 'Tokens +%d (skill=%s) total_sesion=%d' %
+                (int(total or 0), (skill_name or '-'), TOKEN_COUNTER.session_total))
+        except Exception:
+            pass
+
+    def __init__(self, cfg, skill_registry, command_catalog, tools, commands, events, stores):
+        self.cfg = cfg
+        self.skills = skill_registry
+        self.cmds = command_catalog
+        self.tools = tools
+        self.commands = commands
+        self.events = events
+        self.stores = stores
+
+        self.backend, self.backend_name = build_backend(cfg)
+        d = cfg.get('defaults') or {}
+        self.model = d.get('model', '')
+        self.options = d.get('options') or {}
+        self.max_steps = int((cfg.get('agent') or {}).get('max_steps', 10))
+        self.messages = [{'role': 'system', 'content': d.get('system_prompt', 'Eres un asistente útil.')}]
+
+    def list_models(self):
+        return self.backend.list_models()
+
+    def probe_model(self, model_id, timeout_tokens=1):
+        try:
+            _ = self.backend.chat(
+                [{'role': 'user', 'content': 'ping'}],
+                model=model_id,
+                options={'max_tokens': int(timeout_tokens), 'temperature': 0}
+            )
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def _call_llm(self, scope, prompt):
+        emit_usage(self.model, scope, prompt)
+        self.messages.append({'role': 'user', 'content': prompt})
+        try:
+            resp = self.backend.chat(self.messages, model=self.model, options=self.options)
+        except Exception as e:
+            return None, '[ERROR LLM] %s' % e
+        msg = content(resp)
+        self._add_tokens_from_resp(resp, skill_name=scope)
+        self.messages.append({'role': 'assistant', 'content': msg})
+        return msg, None
+
+    def _skills_brief(self, picked):
+        lines = []
+        for final, r, s, state, idx in picked:
+            tag = (' [QUARANTINE]' if state == 'quarantine' else '')
+            lines.append('- %s :: %s%s' % (idx.name, idx.description, tag))
+        return '\n'.join(lines)
+
+    def run(self, user_prompt, selected_override=None):
+        """
+        v4.16: plan_prompt parametrizado por rol.
+
+        - Determina rol (override > heurística prompt).
+        - ROL=orchestrator: 2 fases: plan inicial + plan refinado final.
+        - Ejecuta actions de tipo: respond / skill / tool.
+        - Fallback web: si hay URL y no hay actions, fuerza web-loader -> webfetch.
+        """
+        weight = float((self.cfg.get('score') or {}).get('human_weight', 0.7))
+        from miopencode.core.scores import combined_score
+
+        def comb(name):
+            return combined_score(name, self.stores['auto'], self.stores['human'], human_weight=weight)
+
+        # -------- Selección de skills --------
+        if selected_override:
+            picked = []
+            selected = []
+            for name in list(selected_override):
+                idx = self.skills.get(name)
+                if not idx:
+                    continue
+                picked.append((1.0, 1.0, 1.0, 'ok', idx))
+                selected.append(idx.name)
+            log('info', 'Skill override activo: %s' % ','.join(selected))
+        else:
+            picked = select(user_prompt, self.skills, comb, self.stores['disabled'], self.stores['history'], self.cfg)
+            selected = [p[4].name for p in picked]
+
+        # Telemetría selección
+        try:
+            append_jsonl(self.stores.get('telemetry_path'), {
+                'event': 'skill_selection',
+                'prompt_preview': (user_prompt or '')[:120],
+                'selected': selected,
+                'model': self.model
+            })
+        except Exception:
+            pass
+        _ens_log('skill_selection', (user_prompt or '')[:120], 'seleccionadas: ' + ','.join(selected))
+
+        for n in selected:
+            try:
+                self.stores['auto'].mark_selected(n)
+            except Exception:
+                pass
+        try:
+            self.stores['auto'].save()
+        except Exception:
+            pass
+
+        skills_brief = self._skills_brief(picked)
+        tools_brief = _tools_brief(self.tools)
+
+        # -------- Determinar rol --------
+        role = _detect_role_from_override(selected_override)
+        if not role:
+            role = _detect_role_from_prompt(user_prompt)
+
+        # Si el usuario fuerza el orquestador por rol en skillrole, lo respetamos
+        if 'opencode-orchestrator' in selected:
+            role = 'orchestrator'
+
+        url = _detect_url(user_prompt)
+
+        # -------- Fase 1: PLAN inicial (según rol) --------
+        plan_text, err = self._call_llm('PLAN', plan_prompt_for_role(role, user_prompt, skills_brief, tools_brief))
+        if err:
+            return err
+        plan_obj = extract_json(plan_text)
+        if not isinstance(plan_obj, dict):
+            plan_obj = {}
+
+        # -------- Fase 2: Orquestador (refinado) --------
+        # Si rol=orchestrator, hacemos refinado obligatorio con otra pasada.
+        if role == 'orchestrator':
+            # Construimos observaciones iniciales para el refinado
+            obs = {
+                'initial_plan': plan_obj,
+                'skills_selected': selected,
+                'tools_available': [x[0] for x in (self.tools.list() if hasattr(self.tools, 'list') else [])],
+                'note': 'Refina el plan final ejecutable.'
+            }
+            ref_prompt = (
+                "ORCHESTRATOR REFINE\n"
+                "Devuelve SOLO ```json ...``` con {\"actions\":[],\"done\":false}.\n\n"
+                "OBSERVACIONES:\n" + _safe_json(obs)
+            )
+            ref_text, rerr = self._call_llm('ORCHESTRATOR', ref_prompt)
+            if not rerr:
+                pobj = extract_json(ref_text)
+                if isinstance(pobj, dict) and pobj.get('actions'):
+                    plan_obj = pobj
+
+        actions = plan_obj.get('actions') or []
+
+        # -------- Fallback fuerte WEB --------
+        # Si hay URL y el plan no trae acciones ejecutables => fuerza web-loader
+        if (not actions) and url:
+            actions = [{'type': 'skill', 'name': 'web-loader', 'input': url}]
+            plan_obj['actions'] = actions
+            _ens_log('forced_web_loader', url, 'plan vacío, forzando web-loader')
+
+        # Si sigue vacío => RESPOND
+        if not actions:
+            direct, derr = self._call_llm('RESPOND', user_prompt)
+            if derr:
+                return derr
+            return direct or ''
+
+        last_output = None
+        observations = []
+
+        # -------- Ejecución --------
+        for step in range(1, int(self.max_steps) + 1):
+            actions = plan_obj.get('actions') or []
+            done = bool(plan_obj.get('done'))
+
+            for act in actions:
+                if not isinstance(act, dict):
+                    continue
+                atype = (act.get('type') or '').strip()
+
+                # RESPOND final
+                if atype == 'respond':
+                    _ens_log('respond', (act.get('text') or '')[:120], 'respuesta final')
+                    return act.get('text') or ''
+
+                # TOOL action
+                if atype == 'tool':
+                    tname = (act.get('name') or '').strip()
+                    args = act.get('args') or {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    if not tname:
+                        continue
+                    _ens_log('tool_execution', tname, 'ejecutando tool')
+                    try:
+                        out = self.tools.call(tname, **args)
+                        last_output = out
+                        observations.append({'step': step, 'tool': tname, 'preview': (out or '')[:300]})
+                    except Exception as e:
+                        observations.append({'step': step, 'tool': tname, 'error': str(e)})
+                    continue
+
+                # SKILL action
+                if atype == 'skill':
+                    sname = (act.get('name') or '').strip()
+                    if not sname:
+                        continue
+
+                    # Permitimos web-loader aunque no esté en selected
+                    if (sname != 'web-loader') and selected and (sname not in selected):
+                        continue
+
+                    # web-loader ejecuta tool webfetch directamente (para asegurar funcionalidad)
+                    if sname == 'web-loader':
+                        u = (act.get('input') or '').strip() or url
+                        if not u:
+                            return 'ERROR: web-loader no encontró URL.'
+                        try:
+                            use_skill('web-loader')
+                        except Exception:
+                            pass
+                        _ens_log('web_loader', u, 'usando tool webfetch')
+                        try:
+                            html = self.tools.call('webfetch', url=u)
+                        except Exception as e:
+                            return 'ERROR: webfetch fallo: %s' % e
+                        last_output = html
+                        observations.append({'step': step, 'skill': 'web-loader', 'url': u, 'preview': (html or '')[:300]})
+                        continue
+
+                    # Lifecycle control
+                    state, reason = lifecycle_state(sname, self.stores['history'].get(sname), self.cfg)
+                    if state == 'disabled' and not allowlisted(sname, self.cfg):
+                        try:
+                            self.stores['disabled'].disable(sname, 'auto-disable by lifecycle: %s' % reason)
+                        except Exception:
+                            pass
+                        observations.append({'step': step, 'warning': 'skill_disabled', 'skill': sname, 'reason': reason})
+                        continue
+
+                    idx = self.skills.get(sname)
+                    if not idx:
+                        observations.append({'step': step, 'warning': 'skill_missing', 'skill': sname})
+                        continue
+
+                    body = load_body(idx)
+                    sinput = (act.get('input') or '').strip()
+                    task = user_prompt if not sinput else (user_prompt + "\n\n[INPUT]\n" + sinput)
+
+                    try:
+                        use_skill(sname)
+                    except Exception:
+                        pass
+
+                    skill_prompt = (
+                        "SKILL: %s\n\n%s\n\nTAREA DEL USUARIO\n%s\n\n"
+                        "INSTRUCCIONES\n- Sigue el SKILL estrictamente.\n- Devuelve salida final para el usuario.\n"
+                    ) % (sname, body, task)
+
+                    out, oerr = self._call_llm('SKILL:%s' % sname, skill_prompt)
+                    if oerr:
+                        observations.append({'step': step, 'skill': sname, 'error': oerr})
+                        try:
+                            self.stores['history'].push(sname, False)
+                        except Exception:
+                            pass
+                        continue
+
+                    last_output = out
+                    observations.append({'step': step, 'skill': sname, 'preview': (out or '')[:300]})
+                    try:
+                        self.stores['history'].push(sname, True)
+                    except Exception:
+                        pass
+
+            if done:
+                _ens_log('done', 'plan.done=true', 'bucle terminado')
+                break
+
+            # REFLECT con observaciones reales
+            obs_txt = _safe_json({'step': step, 'observations': observations[-5:]})
+            ref_text, rerr = self._call_llm('REFLECT', reflect_prompt(obs_txt, skills_brief))
+            if rerr:
+                return rerr
+
+            pobj = extract_json(ref_text)
+            if not isinstance(pobj, dict):
+                # fallback: si el modelo no devuelve JSON, devolvemos lo último útil
+                if last_output:
+                    return last_output
+                return ref_text or 'Terminado. (sin respond explícito)'
+
+            plan_obj = pobj
+            if is_enabled():
+                try:
+                    reflect(step, (ref_text or '')[:200])
+                except Exception:
+                    pass
+            _ens_log('reflect', step, 'reflect step ' + str(step))
+
+            if not (plan_obj.get('actions') or []):
+                # sin acciones nuevas: devolvemos lo último
+                if last_output:
+                    return last_output
+                break
+
+        return last_output or 'Terminado. (sin respond explícito)'

@@ -1,0 +1,15 @@
+```json
+{
+  "actions": [
+    {
+      "type": "tool",
+      "name": "webfetch",
+      "args": {
+        "url": "https://developers.redhat.com/articles/the-gdb-developers-gnu-debugger-tutorial-part-1-getting-started-with-the-debugger",
+        "max_bytes": 500000,
+        "timeout": 20
+      }
+    }
+  ],
+  "done": false
+}

@@ -1,0 +1,7 @@
+version: 4.10
+default_model:
+  provider: OpenCode Zen
+  name: MiniMax M2.5 Free
+logging:
+  agent_trace: true
+  level: INFO

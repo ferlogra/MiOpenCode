@@ -1,0 +1,12 @@
+
+
+{
+  "actions": [
+{
+      "type": "skill",
+      "name": "web2moinmoin",
+      "input": "https://developers.redhat.com/articles/the-gdb-developers-gnu-debugger-tutorial-part-1-getting-started-with-the-debugger"
+    }
+  ],
+  "done": false
+}

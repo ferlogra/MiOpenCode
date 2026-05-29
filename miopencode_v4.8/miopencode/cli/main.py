@@ -1,0 +1,660 @@
+# -*- coding: utf-8 -*-
+# FUNCIONALIDAD: CLI/REPL de miopencode y comandos internos (/help, /config, /models, /skills, /skillrole...).
+# REQUERIDO POR: python -m miopencode.cli.main ; deploy/systemd/miopencode.service ; deploy/windows/install-service.ps1
+# NOTA LOG: trazas log('debug', ...) visibles con /levellog debug o /levellog all.
+from __future__ import print_function, unicode_literals
+import argparse, os, sys, json, csv, io
+from miopencode import __version__
+from miopencode.core.config import load_config_with_provenance
+from miopencode.core.eventbus import EventBus
+from miopencode.core.tool_registry import ToolRegistry
+from miopencode.core.command_registry import CommandRegistry
+from miopencode.core import default_tools
+from miopencode.core.skill_loader import SkillRegistry
+from miopencode.core.opencode_commands import CommandCatalog, substitute
+from miopencode.core.scores import AutoScoreStore, HumanFeedbackStore, DisableStore, HistoryStore, combined_score
+from miopencode.core.skill_linter import discover_skill_paths, lint
+from miopencode.core.legacy_normalizer import normalize_tree
+from miopencode.agent.agent import Agent
+from miopencode.plugins.loader import load_plugins
+from miopencode.http.daemon import DaemonServer
+from miopencode.core.compat import input_fn, PY2, to_text
+from miopencode.core.logger import log, set_level, get_level, TokenCounter
+
+TOKEN_COUNTER = TokenCounter()
+
+
+def _cell_text(x):
+    try:
+        return to_text(x)
+    except Exception:
+        try:
+            return to_text(str(x))
+        except Exception:
+            return to_text(repr(x))
+
+
+def _ascii_table(headers, rows):
+    headers = [_cell_text(h) for h in headers]
+    norm_rows = [[_cell_text(c) for c in r] for r in rows]
+    widths = [len(h) for h in headers]
+    for r in norm_rows:
+        for i, c in enumerate(r):
+            if i >= len(widths):
+                widths.append(len(c))
+            else:
+                widths[i] = max(widths[i], len(c))
+    sep = '+-' + '-+-'.join(['-' * w for w in widths]) + '-+'
+    out = [sep,
+           '| ' + ' | '.join([headers[i].ljust(widths[i]) for i in range(len(headers))]) + ' |',
+           sep]
+    for r in norm_rows:
+        out.append('| ' + ' | '.join([r[i].ljust(widths[i]) for i in range(len(headers))]) + ' |')
+    out.append(sep)
+    return '\n'.join(out)
+
+
+def _strip_quotes(s):
+    s = (s or '').strip()
+    if len(s) >= 2 and ((s[0] == s[-1] == '"') or (s[0] == s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _csv_path_from_arg(arg):
+    a = _strip_quotes(arg)
+    return a.strip() if a.strip() else None
+
+def _parse_csv_path(arg):
+    # Admite: "<ruta.csv>", "csv <ruta.csv>", y rutas entre comillas
+    a=(arg or '').strip()
+    if not a:
+        return None
+    parts=a.split()
+    if len(parts) >= 2 and parts[0].lower() == 'csv':
+        return _strip_quotes(' '.join(parts[1:]))
+    for t in parts:
+        tt=_strip_quotes(t)
+        if tt.lower().endswith('.csv'):
+            return tt
+    return None
+
+
+
+def _sort_rows_by_first(rows):
+    def keyfn(r):
+        try:
+            return _cell_text(r[0]).lower()
+        except Exception:
+            return ''
+    return sorted(rows, key=keyfn)
+
+
+def _truncate64(s):
+    t = _cell_text(s)
+    return (t[:64] + '...') if len(t) > 64 else t
+
+
+def _ensure_dir_for(path):
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        try:
+            os.makedirs(d)
+        except Exception:
+            pass
+
+
+def _write_csv(csv_path, headers, rows):
+    _ensure_dir_for(csv_path)
+    if PY2:
+        f = open(csv_path, 'wb')
+        try:
+            w = csv.writer(f)
+            w.writerow([_cell_text(h).encode('utf-8') for h in headers])
+            for r in rows:
+                w.writerow([_cell_text(c).encode('utf-8') for c in r])
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+    else:
+        with io.open(csv_path, 'w', encoding='utf-8', newline='') as f:
+            w = csv.writer(f)
+            w.writerow([_cell_text(h) for h in headers])
+            for r in rows:
+                w.writerow([_cell_text(c) for c in r])
+
+
+def _render_table(headers, rows, csv_path=None):
+    rows = _sort_rows_by_first(list(rows))
+    headers2 = ['#'] + list(headers)
+    rows2 = []
+    for i, r in enumerate(rows, start=1):
+        rows2.append([str(i)] + list(r))
+    table = _ascii_table(headers2, rows2)
+    if csv_path:
+        _write_csv(csv_path, headers2, rows2)
+        table += '\nCSV generado: %s (%d registros)' % (csv_path, len(rows2))
+    return table
+
+
+def _context_banner(app):
+    d = app.cfg.get('defaults') or {}
+    backend = d.get('backend', '')
+    model = d.get('model', '')
+    state_dir = os.path.expanduser((app.cfg.get('state') or {}).get('dir', '~/.local/state/miopencode'))
+    layers = list(app.cfg_layers or [])
+    lines = []
+    lines.append('[CTX] cwd: %s' % os.getcwd())
+    lines.append('[CTX] backend: %s' % (backend or '-'))
+    lines.append('[CTX] model: %s' % (model or '-'))
+    lines.append('[CTX] skills: %d' % (len(app.skills.all()) if app.skills else 0))
+    lines.append('[CTX] commands(md): %d' % (len(getattr(app.oc_cmds, '_cmds', {}) or {})))
+    lines.append('[CTX] state_dir: %s' % state_dir)
+    if layers:
+        lines.append('[CTX] capas config (baja→alta):')
+        for ly in layers:
+            lines.append('  - %s' % ly)
+    return '\n'.join(lines)
+
+
+
+
+def _parse_flags_and_csv(arg):
+    a=(arg or '').strip()
+    toks=a.split()
+    flags=set(); kv={}; csv_path=None
+    i=0
+    while i < len(toks):
+        t=toks[i]
+        if t.startswith('--'):
+            if '=' in t:
+                k,v=t.split('=',1)
+                kv[k]=v
+            else:
+                flags.add(t)
+                if t=='--only' and i+1 < len(toks):
+                    kv['--only']=toks[i+1]
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if csv_path is None and (t.lower().endswith('.csv') or ('/' in t) or ('\\' in t)):
+            csv_path=t
+        i += 1
+    return flags, kv, csv_path
+def _flatten(obj, prefix=''):
+    # returns list of (path, value)
+    items=[]
+    if isinstance(obj, dict):
+        for k in sorted(obj.keys()):
+            p = (prefix + '.' + k) if prefix else k
+            items.extend(_flatten(obj[k], p))
+    elif isinstance(obj, list):
+        # represent list as JSON; also list length
+        items.append((prefix, obj))
+    else:
+        items.append((prefix, obj))
+    return items
+
+
+def _stringify(v):
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    try:
+        return str(v)
+    except Exception:
+        return repr(v)
+
+
+def build_app():
+    base_dir=os.path.dirname(os.path.abspath(__file__))
+    cfg, prov, env_subst, layers = load_config_with_provenance('.')
+    events=EventBus()
+
+    skills=SkillRegistry(); skills.load(os.getcwd())
+    oc=CommandCatalog(); oc.load(os.getcwd())
+
+    tools=ToolRegistry()
+    tools.register('read_file', default_tools.read_file, 'Lee un fichero')
+    tools.register('list_dir', default_tools.list_dir, 'Lista un directorio')
+    tools.register('write_file', default_tools.write_file, 'Escribe un fichero')
+
+    commands=CommandRegistry()
+
+    state_dir=os.path.expanduser((cfg.get('state') or {}).get('dir','~/.local/state/miopencode'))
+
+    ROLE_SKILLS_FILE=os.path.join(state_dir,'role_skills.json')
+
+    def _load_role_skills():
+        # defaults: usa skills del bundle si existen
+        defaults={'orquestador':'', 'resumen-tareas':'task-synthesizer', 'compacta-contexto':'context-packer'}
+        try:
+            if os.path.isfile(ROLE_SKILLS_FILE):
+                with io.open(ROLE_SKILLS_FILE,'r',encoding='utf-8',errors='replace') as f:
+                    data=json.loads(f.read())
+                if isinstance(data, dict):
+                    defaults.update(data)
+        except Exception:
+            pass
+        return defaults
+
+    def _save_role_skills(data):
+        try:
+            d=os.path.dirname(ROLE_SKILLS_FILE)
+            if d and not os.path.isdir(d):
+                os.makedirs(d)
+        except Exception:
+            pass
+        tmp=ROLE_SKILLS_FILE + '.tmp'
+        try:
+            with io.open(tmp,'w',encoding='utf-8') as f:
+                f.write(json.dumps(data, ensure_ascii=False, indent=2))
+            try:
+                os.replace(tmp, ROLE_SKILLS_FILE)
+            except Exception:
+                try:
+                    os.rename(tmp, ROLE_SKILLS_FILE)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    telemetry_path=os.path.join(state_dir,'telemetry.jsonl')
+    stores={
+        'auto': AutoScoreStore(os.path.join(state_dir,'skill_scores.json')),
+        'human': HumanFeedbackStore(os.path.join(state_dir,'skill_feedback.json')),
+        'disabled': DisableStore(os.path.join(state_dir,'disabled_skills.json')),
+        'history': HistoryStore(os.path.join(state_dir,'skill_history.json')),
+        'telemetry_path': telemetry_path
+    }
+
+    agent=Agent(cfg, skills, oc, tools, commands, events, stores)
+
+    class App(object):
+        pass
+    app=App()
+    app.base_dir=base_dir
+    app.cfg=cfg
+    app.cfg_prov=prov
+    app.cfg_layers=layers
+    app.cfg_env_subst=env_subst
+    app.events=events
+    app.skills=skills
+    app.oc_cmds=oc
+    app.tools=tools
+    app.commands=commands
+    app.agent=agent
+    app.stores=stores
+    app.role_skills=_load_role_skills()
+    app.version=__version__
+    app.should_exit=False
+
+    # built-in commands
+    def _help(app,arg):
+        return '\n'.join([
+            'miopencode v%s' % app.version,
+            'REPL: python -m miopencode.cli.main',
+            'One-shot: python -m miopencode.cli.main "<prompt>"',
+            '',
+            'Comandos internos:',
+            app.commands.help_lines(),
+            '',
+            'Comandos estilo OpenCode: /<nombre> desde .opencode/commands/*.md'
+        ])
+
+    def _context(app,arg):
+        return _context_banner(app)
+
+    def _levellog(app,arg):
+        lv=(arg or '').strip().lower()
+        cur=set_level(lv)
+        return 'LOG_LEVEL=' + cur
+
+    def _tokens(app,arg):
+        return json.dumps(TOKEN_COUNTER.snapshot(), ensure_ascii=False, indent=2)
+
+    def _skillrole(app,arg):
+        # Objetivo: gestionar el mapeo rol->skill de forma interactiva.
+        # LOG(debug): muestra trazas de reset/export/import y asignaciones.
+        a=(arg or '').strip()
+        defaults={'orquestador':'', 'resumen-tareas':'task-synthesizer', 'compacta-contexto':'context-packer'}
+
+        def _role_alias(r):
+            # Objetivo: normalizar alias de roles.
+            aliases={'orchestrator':'orquestador','task-summarizer':'resumen-tareas','task-summary':'resumen-tareas',
+                     'context-packer':'compacta-contexto','context':'compacta-contexto','summary':'resumen-tareas'}
+            r=(r or '').strip().lower()
+            return aliases.get(r, r)
+
+        if not a:
+            # Objetivo: listado del mapeo actual (incluye source/path/description).
+            log('debug','/skillrole: listado de rol->skill (con source/path/description)')
+            rows=[]
+            for role in sorted(app.role_skills.keys()):
+                sname=app.role_skills.get(role) or ''
+                idx=app.skills.get(sname) if sname else None
+                rows.append([role,
+                             sname or '(no configurado)',
+                             (idx.source if idx else ''),
+                             (idx.path if idx else ''),
+                             (idx.description if idx else '')])
+            return _render_table(['rol','skill','source','path','description'], rows, None)
+
+        parts=a.split()
+        if parts[0] == '--reset':
+            log('debug','/skillrole --reset: restaurando defaults')
+            app.role_skills = dict(defaults)
+            _save_role_skills(app.role_skills)
+            return 'OK: mapeo restaurado a defaults'
+
+        if parts[0] == '--export':
+            if len(parts) < 2:
+                return 'Uso: /skillrole --export <ruta.json>'
+            out_path=_strip_quotes(' '.join(parts[1:]))
+            log('debug','/skillrole --export -> %s' % out_path)
+            try:
+                d=os.path.dirname(out_path)
+                if d and not os.path.isdir(d):
+                    os.makedirs(d)
+            except Exception:
+                pass
+            with io.open(out_path,'w',encoding='utf-8') as f:
+                f.write(json.dumps(app.role_skills, ensure_ascii=False, indent=2))
+            return 'Exportado: %s' % out_path
+
+        if parts[0] == '--import':
+            if len(parts) < 2:
+                return 'Uso: /skillrole --import <ruta.json>'
+            in_path=_strip_quotes(' '.join(parts[1:]))
+            log('debug','/skillrole --import <- %s' % in_path)
+            if not os.path.isfile(in_path):
+                return 'No existe: %s' % in_path
+            try:
+                with io.open(in_path,'r',encoding='utf-8',errors='replace') as f:
+                    data=json.loads(f.read())
+            except Exception as e:
+                return 'JSON inválido: %s' % e
+            if not isinstance(data, dict):
+                return 'JSON inválido: se esperaba objeto {rol:skill}'
+            newmap=dict(defaults)
+            for k,v in data.items():
+                role=_role_alias(k)
+                if role not in newmap:
+                    continue
+                sname=(v or '').strip()
+                if sname and (app.skills.get(sname) is None):
+                    return 'Skill no encontrada en import: %s' % sname
+                newmap[role]=sname
+            app.role_skills=newmap
+            _save_role_skills(app.role_skills)
+            return 'OK: importado desde %s' % in_path
+
+        # Asignación estándar
+        role=_role_alias(parts[0])
+        rest=' '.join(parts[1:]).strip() if len(parts)>1 else ''
+        if role not in app.role_skills:
+            return 'Rol no válido. Usa: ' + ', '.join(sorted(app.role_skills.keys()))
+        if not rest:
+            return 'Rol %s -> %s' % (role, app.role_skills.get(role) or '(no configurado)')
+        sname=rest
+        if sname and (app.skills.get(sname) is None):
+            return 'Skill no encontrada: %s' % sname
+        log('debug','/skillrole: asignando rol=%s -> skill=%s' % (role, sname))
+        app.role_skills[role]=sname
+        _save_role_skills(app.role_skills)
+        return 'OK: %s -> %s' % (role, sname or '(no configurado)')
+
+    def _run_role(app, role, text):
+        # Objetivo: ejecutar el agente forzando la skill asociada a un rol.
+        log('debug','_run_role: role=%s' % role)
+        sname=app.role_skills.get(role) or ''
+        if not sname:
+            return 'No hay skill configurada para %s (usa /skillrole %s <skill>)' % (role, role)
+        if app.skills.get(sname) is None:
+            return 'Skill configurada no existe: %s' % sname
+        log('info','Ejecución forzada rol=%s skill=%s' % (role, sname))
+        return app.agent.run(text, selected_override=[sname])
+
+    def _orquestador(app,arg):
+        return _run_role(app, 'orquestador', arg or '')
+
+    def _resumen_tareas(app,arg):
+        return _run_role(app, 'resumen-tareas', arg or '')
+
+    def _compacta_contexto(app,arg):
+        return _run_role(app, 'compacta-contexto', arg or '')
+
+    def _exit(app,arg):
+        app.should_exit=True
+        return 'Saliendo...'
+
+    def _skills(app,arg):
+        csv_path = _parse_csv_path(arg) or _csv_path_from_arg(arg)
+        rows=[]
+        for s in app.skills.all():
+            rows.append([s.name, s.source, s.description, s.path])
+        return _render_table(['name','source','description','path'], rows, csv_path)
+
+    def _models(app,arg):
+        a=(arg or '').strip()
+        if a in ('--json','json') or '--json' in a.split():
+            return json.dumps(app.agent.list_models(), ensure_ascii=False, indent=2)
+        csv_path = _parse_csv_path(arg) or _csv_path_from_arg(arg)
+        models_resp=app.agent.list_models()
+        data=[]
+        if isinstance(models_resp, dict) and 'data' in models_resp and isinstance(models_resp['data'], list):
+            data=models_resp['data']
+        elif isinstance(models_resp, list):
+            data=models_resp
+        rows=[]
+        for m in data:
+            if isinstance(m, dict):
+                mid=m.get('id','')
+                owned=(m.get('owned_by') or '')
+            else:
+                mid=str(m)
+                owned=''
+            rows.append([mid, owned])
+        if not rows:
+            d=app.cfg.get('defaults') or {}
+            rows.append([d.get('model','') or '(no disponible)', ''])
+        return _render_table(['model','owned_by'], rows, csv_path)
+
+    def _models_list(app,arg):
+        # Soporta: --only default, y export CSV con 'csv <ruta>' o '<ruta.csv>'
+        flags, kv, csv_path = _parse_flags_and_csv(arg)
+        csv_path = _parse_csv_path(arg) or csv_path or _csv_path_from_arg(arg)
+        only_default = (kv.get('--only','').lower() == 'default') or ('--only=default' in (arg or ''))
+
+        d=app.cfg.get('defaults') or {}
+        default_model=d.get('model','')
+        backend_name=d.get('backend','')
+        backend_cfg=(app.cfg.get('backends') or {}).get(backend_name) or {}
+        api_env=backend_cfg.get('api_key_env')
+        api_present = bool(os.environ.get(api_env,'')) if api_env else True
+        models_resp=app.agent.list_models()
+        data=[]
+        if isinstance(models_resp, dict) and 'data' in models_resp and isinstance(models_resp['data'], list):
+            data=models_resp['data']
+        elif isinstance(models_resp, list):
+            data=models_resp
+        mlcfg=(app.cfg.get('models_list') or {})
+        probe_limit=int(mlcfg.get('probe_limit', 10))
+        do_probe=bool(mlcfg.get('probe', True))
+        rows=[]
+        if not data:
+            note='OK' if api_present else ('Falta %s' % api_env)
+            probed='no'; responds='no'
+            if do_probe and api_present and default_model:
+                ok, err = app.agent.probe_model(default_model)
+                probed='si'; responds='si' if ok else 'no'
+                if err: note=err[:80]
+            rows.append([default_model or '(no configurado)', backend_name or '-', 'si' if default_model else 'no', probed, responds, note])
+            if only_default:
+                rows = [r for r in rows if len(r)>2 and r[2]=='si']
+            return _render_table(['model','backend','default','probed','responde','nota'], rows, csv_path)
+        probed_count=0
+        for m in data:
+            mid = m.get('id') if isinstance(m, dict) else str(m)
+            owned = (m.get('owned_by') if isinstance(m, dict) else '') or ''
+            is_def = (mid == default_model)
+            probed='no'; responds='n/a'; note=owned
+            if do_probe and api_present and (is_def or probed_count < probe_limit):
+                ok, err = app.agent.probe_model(mid)
+                probed='si'; responds='si' if ok else 'no'
+                if err: note=(owned + ' | ' if owned else '') + err[:80]
+                probed_count += 1
+            rows.append([mid, backend_name, 'si' if is_def else 'no', probed, responds, note])
+        if only_default:
+            rows = [r for r in rows if len(r)>2 and r[2]=='si']
+        return _render_table(['model','backend','default','probed','responde','nota'], rows, csv_path)
+
+    def _config(app,arg):
+        flags, kv, csv_path = _parse_flags_and_csv(arg)
+        only = kv.get('--only')
+        if only and only.endswith('*'):
+            only = only[:-1]
+        diff = ('--diff' in flags)
+
+        items=_flatten(app.cfg, '')
+        rows=[]
+
+        if diff:
+            hist = (app.cfg_prov or {}).get('__history__') or {}
+            for path,val in items:
+                p = path if path else '.'
+                if only and not p.startswith(only):
+                    continue
+                chain = hist.get(p) or hist.get(path) or []
+                uniq=[]
+                for s in chain:
+                    if s not in uniq:
+                        uniq.append(s)
+                if len(uniq) > 1:
+                    rows.append([p, ' -> '.join(uniq), _truncate64(_stringify(val))])
+            header='CONFIG DIFF ENTRE CAPAS (v4.5)'
+            return header + '\n\n' + _render_table(['ruta','capas','valor'], rows, csv_path)
+
+        for path,val in items:
+            p = path if path else '.'
+            if only and not p.startswith(only):
+                continue
+            src=app.cfg_prov.get(path,'(no definido)')
+            rows.append([p, src, _truncate64(_stringify(val))])
+        header='CONFIG MERGEADO (v4.5)\n' + 'Capas (baja→alta):\n- ' + '\n- '.join(app.cfg_layers)
+        if app.cfg_env_subst:
+            header += 'Sustituciones {env:VAR} detectadas:\n' + '\n'.join(['- %s (x%d)' % (k, app.cfg_env_subst[k]) for k in sorted(app.cfg_env_subst.keys())])
+        return header + '\n\n' + _render_table(['ruta','origen','valor'], rows, csv_path)
+
+    def _lint(app,arg):
+        lcfg=(app.cfg.get('lint') or {})
+        min_score=float(lcfg.get('min_score',0.4))
+        weight=float((app.cfg.get('score') or {}).get('human_weight',0.7))
+        def score_fn(n):
+            return combined_score(n, app.stores['auto'], app.stores['human'], human_weight=weight)
+        report=lint(discover_skill_paths('.'), score_fn, min_score=min_score)
+        return json.dumps(report, ensure_ascii=False, indent=2)
+
+    def _normalize(app,arg):
+        changed=normalize_tree(os.path.join(os.getcwd(),'.opencode','skills'))
+        return 'Normalizadas: %d\n%s' % (len(changed), '\n'.join(['- '+p for p in changed]))
+
+    def _rate(app,arg):
+        parts=arg.split(None,2)
+        if len(parts)<2:
+            return 'Uso: /rate <skill> <1-5> [comentario]'
+        name=parts[0]; rating=parts[1]; comment=parts[2] if len(parts)>2 else None
+        app.stores['human'].rate(name, rating, comment)
+        return 'OK: feedback guardado'
+
+    def _disabled(app,arg):
+        return json.dumps(app.stores['disabled'].data, ensure_ascii=False, indent=2)
+
+    commands.register('/help', _help, 'Ayuda')
+    commands.register('/context', _context, 'Muestra control de contexto')
+    commands.register('/levellog', _levellog, 'LevelLog debug|info|warning|critical|all')
+    commands.register('/tokens', _tokens, 'Tokens por sesión y por skill')
+    commands.register('/skillrole', _skillrole, 'Roles: --reset/--export/--import o lista/asigna')
+    commands.register('/orquestador', _orquestador, 'Ejecuta usando skill del rol orquestador')
+    commands.register('/resumen-tareas', _resumen_tareas, 'Ejecuta usando skill de resumen de tareas')
+    commands.register('/compacta-contexto', _compacta_contexto, 'Ejecuta usando skill de compacta contexto')
+    commands.register('/exit', _exit, 'Salir')
+    commands.register('/skills', _skills, 'Tabla de skills (opcional: export CSV)')
+    commands.register('/models', _models, 'Tabla de modelos (opcional: CSV, --json para raw)')
+    commands.register('/models-list', _models_list, 'Tabla de modelos + probe (opcional: CSV)')
+    commands.register('/model-list', _models_list, 'Alias de /models-list')
+    commands.register('/config', _config, 'Tabla config (truncado 64) + origen (opcional: CSV)')
+    commands.register('/lint', _lint, 'Linter skills (score mínimo)')
+    commands.register('/normalize', _normalize, 'Normaliza skills legacy')
+    commands.register('/rate', _rate, 'Feedback humano a una skill')
+    commands.register('/disabled', _disabled, 'Lista skills deshabilitadas')
+
+    load_plugins(app.cfg, app, app.events, app.commands, app.tools)
+    return app
+
+
+def repl(app):
+    print('miopencode v%s' % app.version)
+    print('Escribe /help. Ctrl+D para salir.\n')
+    print(_context_banner(app))
+    print('')
+    while not app.should_exit:
+        try:
+            line=input_fn('miopencode> ')
+        except (EOFError, KeyboardInterrupt):
+            print('')
+            break
+        if not line.strip():
+            continue
+        try:
+            if line.startswith('/'):
+                res=app.commands.dispatch(app, line)
+                if res is not None:
+                    print('\n'+res+'\n')
+                    continue
+                # OpenCode-style command templates
+                name=line.split(None,1)[0].lstrip('/')
+                arg=line.split(None,1)[1] if len(line.split(None,1))>1 else ''
+                cmd=app.oc_cmds.get(name)
+                if cmd:
+                    prompt=substitute(cmd.template, arg)
+                    out=app.agent.run(prompt)
+                    print('\n'+out+'\n')
+                else:
+                    print('\nComando desconocido\n')
+                continue
+            out=app.agent.run(line)
+            print('\n'+out+'\n')
+        except Exception as e:
+            print('\n[ERROR] %s\n' % e)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] not in ('daemon',) and not argv[0].startswith('-'):
+        app = build_app()
+        prompt = ' '.join(argv)
+        out = app.agent.run(prompt)
+        print(out)
+        return 0
+
+    ap=argparse.ArgumentParser(description='miopencode v4.3')
+    sub=ap.add_subparsers(dest='cmd')
+    d=sub.add_parser('daemon', help='Daemon HTTP')
+    d.add_argument('--host', default='127.0.0.1')
+    d.add_argument('--port', default='8088')
+    args=ap.parse_args(argv)
+
+    app=build_app()
+    if args.cmd=='daemon':
+        srv=DaemonServer(args.host, args.port, app)
+        print('Daemon en %s:%s' % (args.host, args.port))
+        srv.serve_forever()
+        return 0
+
+    repl(app)
+    return 0
+
+if __name__=='__main__':
+    sys.exit(main())
