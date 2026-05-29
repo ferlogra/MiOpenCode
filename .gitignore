@@ -26,3 +26,10 @@ Thumbs.db
 
 # Archives (keep the important ones, ignore temp)
 *.tmp
+
+# Model files (large, may contain sensitive data)
+all_models*.json
+all_models_*.json
+models*.json
+openrouter_models.json
+litellm_models.json
